@@ -110,3 +110,15 @@ test('real client fills ring arcs by remaining quota with independent reset coun
   walk(short, n => { if (typeof n.props?.['data-quota-countdown'] === 'string') labels.push(text(n.children)); });
   assert.deepEqual(labels, ['33M', '5H']);
 });
+
+test('optimized client polls only on minute boundaries, backs off errors, and skips hidden tabs', () => {
+  // The client factory source is loaded verbatim; assert the performance
+  // invariants directly so a future regression fails the test.
+  assert.equal(/setInterval\s*\(\s*\(\s*\)\s*=>\s*setNow/.test(source), false, 'no 1s render interval');
+  assert.match(source, /nextFlipDelay/, 'minute-boundary ticking present');
+  assert.match(source, /visibilityState\s*===\s*'hidden'/, 'hidden tabs skip polling');
+  assert.match(source, /ERROR_RETRY_MS\s*\*\s*2\s*\*\*/, 'exponential backoff present');
+  assert.match(source, /zoneFormatters/, 'Intl formatter is cached');
+  assert.match(source, /contain:\s*layout style/, 'CSS containment applied');
+  assert.match(source, /forceNext/, 'manual refresh forces a fresh query');
+});

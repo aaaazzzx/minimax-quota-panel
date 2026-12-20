@@ -100,6 +100,34 @@ test('uses only the fixed read-only command, coalesces calls, and honors forced 
   assert.equal(forced.hourly.remaining, 54);
 });
 
+test('optimized Host keeps no timers and caches successful reads only', async t => {
+  const { host, scope } = fakeHost(child => {
+    child.stdout.write(JSON.stringify(payload()));
+    child.emit('close', 0, null);
+  });
+  t.after(() => scope.dispose());
+  // No setInterval / expiry timer: the visible panel owns all scheduling.
+  assert.equal(host.timer, undefined);
+  assert.equal(host.expiryTimer, undefined);
+  const first = await host.read();
+  const second = await host.read();
+  assert.equal(second, first);
+  assert.equal(scope.calls.length, 1);
+  const forced = await host.read({ force: true });
+  assert.notEqual(forced, first);
+  assert.equal(scope.calls.length, 2);
+});
+
+test('errors are never cached so the caller controls retry backoff', async t => {
+  const { host, scope } = fakeHost(child => child.emit('error', new Error('offline')));
+  t.after(() => scope.dispose());
+  const first = await host.read();
+  assert.equal(first.reason, 'missing');
+  const second = await host.read();
+  assert.equal(second.reason, 'missing');
+  assert.equal(scope.calls.length, 2);
+});
+
 test('missing Node runtime returns a missing error', async t => {
   const { host, scope } = fakeHost(child => child.emit('error', Object.assign(new Error('not found'), { code: 'ENOENT' })));
   t.after(() => scope.dispose());
@@ -130,7 +158,13 @@ test('a hung child is killed and a late response cannot replace the error', asyn
   assert.equal(value.reason, 'query');
   hung.stdout.write(JSON.stringify(payload()));
   hung.emit('close', 0, null);
-  assert.equal(await host.read(), value);
+  // Errors are not cached: a retry starts a fresh query. The late stdout
+  // from the killed child must still not change the stored snapshot.
+  const before = host.snapshot;
+  assert.equal(before, value);
+  const retry = await host.read();
+  assert.equal(retry.reason, 'query');
+  assert.notEqual(retry, value);
 });
 
 test('bounded output rejects an oversized buffer', async t => {

@@ -4,11 +4,18 @@ window.__ModuleLoader__.load({
     const React = require('react');
     const h = React.createElement;
     const NS = 'minimax-quota-panel';
-    const { useState, useEffect } = React;
+    const { useState, useEffect, useRef } = React;
+
+    const MINUTE = 60_000;
+    const POLL_MS = 60_000;
+    const ERROR_RETRY_MS = 30_000;
+    const MAX_ERROR_RETRY_MS = 5 * MINUTE;
+    const TICK_EPSILON_MS = 20;
+
     const copy = {
       zh: {
         hourly: '5 小时额度', weekly: '周额度', left: '剩余', used: '已用',
-        updated: '更新 {time}', reset: '重置 {time}', now: '现在',
+        updated: '更新 {time}', reset: '重置 {time}',
         waiting: '正在查询…', refresh: '刷新', checking: '正在刷新…',
         noReset: '不限期', missing: '未找到 MiniMax CLI。请先在终端运行 mmx quota 检查登录。',
         auth: 'MiniMax CLI 登录失效，请在终端重新登录后刷新。',
@@ -18,7 +25,7 @@ window.__ModuleLoader__.load({
       },
       en: {
         hourly: '5-hour quota', weekly: 'Weekly quota', left: 'left', used: 'Used',
-        updated: 'Updated {time}', reset: 'Resets {time}', now: 'Now',
+        updated: 'Updated {time}', reset: 'Resets {time}',
         waiting: 'Checking quota…', refresh: 'Refresh', checking: 'Checking…',
         noReset: 'No reset limit', missing: 'MiniMax CLI was not found. Check its sign-in with mmx quota.',
         auth: 'MiniMax CLI sign-in expired. Sign in again in a terminal, then refresh.',
@@ -35,6 +42,30 @@ window.__ModuleLoader__.load({
     // Match the existing dsh-minimax-usage plugin's remaining-percent bands
     // and semantic color tokens, including the same fallbacks for older themes.
     const toneOf = percent => !Number.isFinite(percent) ? 'muted' : percent < 20 ? 'danger' : percent < 50 ? 'warn' : 'ok';
+    // Consecutive failures back off 30s, 60s, 120s ... up to 5 minutes.
+    const backoff = failures => Math.min(MAX_ERROR_RETRY_MS, ERROR_RETRY_MS * 2 ** Math.max(0, failures - 1));
+    // The ring text only ever shows whole minutes (or whole hours/days), so it
+    // changes exactly when the remaining time crosses a minute boundary. Arming
+    // one timeout per boundary replaces a 1s interval: ~60x fewer renders.
+    const nextFlipDelay = (now, resets) => {
+      let delay = MINUTE;
+      for (const at of resets) {
+        if (!Number.isFinite(at)) continue;
+        const into = (((at - now) % MINUTE) + MINUTE) % MINUTE;
+        delay = Math.min(delay, into > 0 ? into : MINUTE);
+      }
+      return delay;
+    };
+    // Building an Intl.DateTimeFormat dominates formatToParts; keep one per locale.
+    const zoneFormatters = new Map();
+    const zoneName = (localeId, at) => {
+      let formatter = zoneFormatters.get(localeId);
+      if (!formatter) {
+        formatter = new Intl.DateTimeFormat(localeId, { timeZoneName: 'short' });
+        zoneFormatters.set(localeId, formatter);
+      }
+      return formatter.formatToParts(at).find(part => part.type === 'timeZoneName')?.value;
+    };
 
     function QuotaGauge({ winding, data, now, t }) {
       const present = Number.isFinite(data?.remaining) && Number.isFinite(data?.resetAt);
@@ -84,17 +115,28 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState('');
       const [requested, setRequested] = useState(false);
       const [revision, setRevision] = useState(0);
+      const forceNext = useRef(false);
+
       useEffect(() => {
-        let disposed = false, timer;
-        const controller = new AbortController();
-        const poll = async () => {
-          let retry = 60_000;
+        let disposed = false, timer, controller, failures = 0;
+        const firstForce = forceNext.current;
+        forceNext.current = false;
+        const hidden = () => document.visibilityState === 'hidden';
+        const arm = (delay, force) => {
+          if (disposed) return;
+          timer = setTimeout(() => { if (hidden()) arm(POLL_MS, false); else void run(force); }, delay);
+        };
+        const run = async force => {
+          clearTimeout(timer);
+          controller?.abort();
+          controller = new AbortController();
+          let retry = POLL_MS, forceAfter = false;
           try {
             const rpcId = crypto.randomUUID();
             const response = await fetch('api/minimaxQuota/getQuota', {
               method:'POST', credentials:'same-origin', signal:controller.signal,
               headers:{ 'content-type':'application/json' },
-              body:JSON.stringify({ type:'client-request', rpcId, method:'minimaxQuota/getQuota', payload:{ args:{ force:true } } }),
+              body:JSON.stringify({ type:'client-request', rpcId, method:'minimaxQuota/getQuota', payload:{ args:{ force:Boolean(force) } } }),
             });
             if (!response.ok) throw Error('HTTP');
             const envelope = await response.json();
@@ -104,44 +146,61 @@ window.__ModuleLoader__.load({
             if (disposed) return;
             setNow(Date.now());
             if (result.state !== 'error' && ['hourly', 'weekly'].every(k => Number.isFinite(result[k]?.remaining) && Number.isFinite(result[k]?.resetAt))) {
+              failures = 0;
               setSnapshot(result);
               setError('');
               const due = Math.min(...[result.hourly.resetAt, result.weekly.resetAt].filter(at => at > Date.now()));
-              if (Number.isFinite(due)) retry = Math.max(300, Math.min(60_000, due - Date.now() + 500));
-            } else if (result.state === 'error' && ['auth', 'missing', 'format', 'query'].includes(result.reason)) {
-              setSnapshot(null);
-              setError(result.reason);
-              if (result.reason === 'query') retry = 30_000;
+              if (Number.isFinite(due)) {
+                retry = Math.max(300, Math.min(POLL_MS, due - Date.now() + 500));
+                forceAfter = true;
+              }
             } else {
+              failures += 1;
               setSnapshot(null);
-              setError('format');
+              setError(result.state === 'error' && ['auth', 'missing', 'format', 'query'].includes(result.reason) ? result.reason : 'format');
+              retry = backoff(failures);
             }
           } catch {
             if (disposed) return;
+            failures += 1;
             setSnapshot(null);
             setError('query');
-            retry = 30_000;
+            retry = backoff(failures);
           } finally {
             if (!disposed) setRequested(false);
           }
-          if (!disposed) timer = setTimeout(() => { void poll(); }, retry);
+          arm(retry, forceAfter);
         };
-        void poll();
-        return () => { disposed = true; clearTimeout(timer); controller.abort(); };
-      }, [revision]);
-      useEffect(() => {
-        const tick = setInterval(() => setNow(Date.now()), 1_000);
+        const onVisibility = () => { if (!hidden()) void run(false); };
+        document.addEventListener('visibilitychange', onVisibility);
+        void run(firstForce);
         return () => {
-          clearInterval(tick);
+          disposed = true;
+          clearTimeout(timer);
+          controller?.abort();
+          document.removeEventListener('visibilitychange', onVisibility);
         };
-      }, []);
+      }, [revision]);
+
+      // Re-render only when a displayed value can actually change.
+      useEffect(() => {
+        if (!snapshot) return undefined;
+        let timer;
+        const arm = () => {
+          const delay = Math.max(50, nextFlipDelay(Date.now(), [snapshot.hourly.resetAt, snapshot.weekly.resetAt]) + TICK_EPSILON_MS);
+          timer = setTimeout(() => { setNow(Date.now()); arm(); }, delay);
+        };
+        arm();
+        return () => clearTimeout(timer);
+      }, [snapshot]);
+
       const available = !!snapshot && snapshot.state !== 'error' && ['hourly', 'weekly'].every(k => Number.isFinite(snapshot[k]?.resetAt));
       const failure = error || snapshot?.reason;
       const message = { auth: t.auth, missing: t.missing, format: t.format }[failure] || t.query;
-      return h('section', { className:'mqx-panel', 'data-minimax-quota':NS, 'data-local-time': new Intl.DateTimeFormat(localeId, { timeZoneName:'short' }).formatToParts(now).find(p => p.type === 'timeZoneName')?.value },
+      return h('section', { className:'mqx-panel', 'data-minimax-quota':NS, 'data-local-time': zoneName(localeId, now), 'aria-busy': requested ? 'true' : undefined },
         h('div', { className:'mqx-top' },
           h('span', { className:'mqx-updated' }, available ? t.updated.replace('{time}', clock(new Date(snapshot.checkedAt))) : requested ? t.checking : t.waiting),
-          h('button', { className:'mqx-refresh', type:'button', onClick:() => { setRequested(true); setRevision(value => value + 1); }, disabled:requested, title:t.refresh, 'aria-label':t.refresh }, '↻')
+          h('button', { className:'mqx-refresh', type:'button', onClick:() => { forceNext.current = true; setRequested(true); setRevision(value => value + 1); }, disabled:requested, title:t.refresh, 'aria-label':t.refresh }, '↻')
         ),
         available ? h('div', { className:'mqx-gauges' },
           h(QuotaGauge, { winding:'hourly', data:snapshot.hourly, now, t }),
@@ -151,7 +210,7 @@ window.__ModuleLoader__.load({
     }
 
     const css = `
-      .mqx-panel {box-sizing:border-box;width:100%;min-width:0;padding:6px 10px 8px;color:var(--dsw-alias-label-primary);font-family:inherit}
+      .mqx-panel {box-sizing:border-box;width:100%;min-width:0;padding:6px 10px 8px;color:var(--dsw-alias-label-primary);font-family:inherit;contain:layout style}
       .mqx-top {display:flex;align-items:center;justify-content:space-between;min-height:24px;gap:8px;font-size:11px;line-height:16px}
       .mqx-updated {font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary)}
       .dsh-sidebar .mqx-refresh,.mqx-panel .mqx-refresh {display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;min-width:0;padding:0;margin:0;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}
@@ -165,6 +224,7 @@ window.__ModuleLoader__.load({
       .mqx-arc.mqx-warn {stroke:var(--dsw-alias-state-warn-primary,#f59e0b)}
       .mqx-arc.mqx-danger {stroke:var(--dsw-alias-state-error-primary,#ef4444)}
       .mqx-arc.mqx-muted {stroke:var(--dsw-alias-label-tertiary,#64748b);opacity:.55}
+      @media (prefers-reduced-motion: reduce) {.mqx-arc {transition:none}}
       .mqx-refresh:focus-visible {outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
       .mqx-dialText {position:relative;display:flex;align-items:center;flex-direction:column;gap:3px;pointer-events:none}
       .mqx-dialText strong {font-size:19px;font-weight:650;line-height:22px;letter-spacing:-.03em;font-variant-numeric:tabular-nums;white-space:nowrap}

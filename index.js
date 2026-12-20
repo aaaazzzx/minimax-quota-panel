@@ -3,30 +3,29 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { extractQuota } from './quota.js';
 
-const POLL_MS = 60_000;
 const EXEC_TIMEOUT_MS = 25_000;
+// Successful snapshots are reused for this long, so several clients, a remount
+// or a tab switch cannot turn into several CLI processes for the same minute.
+const CACHE_MS = 30_000;
 const MAX_OUTPUT = 256 * 1024;
 const HOME_VAR = 'MINIMAX_QUOTA_PANEL_TEST_HOME';
 const CLI_PACKAGE = 'mmx-cli';
 
-function failureReason(code) {
-  if (code === 3) return 'auth';
-  if (code === 'CLI_MISSING' || code === 'ENOENT') return 'missing';
-  if (['MMX_FORMAT', 'MMX_POOL', 'MMX_STATUS', 'MMX_PERCENT', 'MMX_RESET'].includes(code)) return 'format';
-  return 'query';
-}
-
-/** Host owned, read-only quota poller and minimal authenticated RPC surface. */
+/**
+ * Host owned, read-only quota reader with a minimal authenticated RPC surface.
+ * It keeps no timers: the visible panel decides when to ask, so a hidden
+ * sidebar or a closed window costs no processes and no wake-ups.
+ */
 export default class MiniMaxQuotaPanel {
   static inject = ['connection'];
   static name = 'minimax-quota-panel';
 
-  constructor(ctx, timeout = EXEC_TIMEOUT_MS) {
+  constructor(ctx, timeout = EXEC_TIMEOUT_MS, cacheMs = CACHE_MS) {
     this.ctx = ctx;
     this.timeout = timeout;
+    this.cacheMs = cacheMs;
     this.pending = undefined;
     this.snapshot = { state: 'loading' };
-    this.expiryTimer = undefined;
     ctx.provide(this.name, this);
     // Use DSH's own authenticated, read-only /api transport. No CLI
     // credentials or raw command output are sent to the browser.
@@ -49,23 +48,15 @@ export default class MiniMaxQuotaPanel {
       },
     });
     if (ctx.effect) ctx.effect(() => disposeRpc, 'minimax-quota-panel: read-only RPC');
-    this.timer = undefined;
-    if (ctx.effect) ctx.effect(() => {
-      this.timer = setInterval(() => { void this.read(); }, POLL_MS);
-      this.timer.unref?.();
-      return () => {
-        clearInterval(this.timer);
-        this.timer = undefined;
-        clearTimeout(this.expiryTimer);
-      };
-    }, 'minimax-quota-panel: poll');
   }
 
   async read(options) {
     if (this.pending) return this.pending;
     const force = Boolean(options?.force);
-    if (!force && Number.isFinite(this.snapshot.checkedAt) && Date.now() - this.snapshot.checkedAt < 10_000) {
-      return this.snapshot;
+    const cached = this.snapshot;
+    // Errors are never cached: the caller owns the retry schedule.
+    if (!force && cached.state !== 'error' && Number.isFinite(cached.checkedAt) && Date.now() - cached.checkedAt < this.cacheMs) {
+      return cached;
     }
     const request = this.query(process.platform, process.env[HOME_VAR] || homedir());
     this.pending = request;
@@ -86,9 +77,8 @@ export default class MiniMaxQuotaPanel {
     }[platform] ?? [join(home, '.npm-global', 'lib', 'node_modules', CLI_PACKAGE, 'dist', 'mmx.mjs'), join(home, '.local', 'lib', 'node_modules', CLI_PACKAGE, 'dist', 'mmx.mjs')];
     const candidates = [...new Set(paths)];
     const started = Date.now();
-    // DSH Desktop's Host runs inside Electron. A child spawned from it must
-    // explicitly use Node mode; passing our own narrow environment (below)
-    // otherwise drops that flag and starts a second GUI with no JSON output.
+    // A child spawned from the DSH Desktop Host needs a complete Windows
+    // environment; a narrow one makes the CLI exit without JSON on stdout.
     const childEnv = {
       PATH: process.env.PATH ?? process.env.Path ?? '',
       PATHEXT: process.env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM',
@@ -134,14 +124,6 @@ export default class MiniMaxQuotaPanel {
           if (code !== 0 || signal) return finish({ state: 'error', reason: 'query', checkedAt: started });
           try {
             const data = extractQuota(JSON.parse(output));
-            clearTimeout(this.expiryTimer);
-            const upcoming = [data.hourly.resetAt, data.weekly.resetAt].filter(v => Number.isFinite(v) && v > Date.now());
-            if (upcoming.length > 0) {
-              this.expiryTimer = setTimeout(() => {
-                if (this.snapshot?.checkedAt === started) void this.read({ force: true });
-              }, Math.min(...upcoming) - Date.now() + 250);
-              this.expiryTimer.unref?.();
-            }
             finish({ state: 'ok', ...data, fedAt: started, checkedAt: Date.now() });
           } catch {
             finish({ state: 'error', reason: 'format', checkedAt: started });

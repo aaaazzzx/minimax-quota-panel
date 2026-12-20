@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "MiniMax quota",
+    "description": "Keep two MiniMax M Plan quota rings at the bottom-left of the sidebar, above the account menu. Arc length and color show the remaining quota, and each center counts down to reset and shows the remaining percentage. Refresh manually or automatically. Queries use the official local mmx CLI's existing sign-in without reading or returning an API key or spending generation quota."
+  }
+}

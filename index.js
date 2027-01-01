@@ -72,7 +72,7 @@ export default class MiniMaxQuotaPanel {
   async query(platform, home) {
     const npm = join(platform === 'win32' ? process.env.APPDATA || join(home, 'AppData', 'Roaming') : join(home, '.npm-global'), 'npm', 'node_modules');
     const paths = {
-      win32: [join(npm, CLI_PACKAGE, 'dist', 'mmx.mjs'), join(home, 'AppData', 'Roaming', 'npm', 'node_modules', CLI_PACKAGE, 'dist', 'mmx.mjs')],
+      win32: [join(npm, CLI_PACKAGE, 'dist', 'mmx.mjs')],
       darwin: [join(npm, CLI_PACKAGE, 'dist', 'mmx.mjs'), join(home, '.nvm', 'current', 'lib', 'node_modules', CLI_PACKAGE, 'dist', 'mmx.mjs')],
     }[platform] ?? [join(home, '.npm-global', 'lib', 'node_modules', CLI_PACKAGE, 'dist', 'mmx.mjs'), join(home, '.local', 'lib', 'node_modules', CLI_PACKAGE, 'dist', 'mmx.mjs')];
     const candidates = [...new Set(paths)];
